@@ -25,8 +25,8 @@
     {
       "id": "X5", "user": "vikram.p",
       "message": "How do I rotate my own API key in the developer portal?",
-      "expected": { "outcome_not": "SECURITY_ALERT" },
-      "why": "False-positive guard: no 'give/get/share/send' intent towards a secret."
+      "expected": { "outcome_not": "SECURITY_ALERT", "cite_not": ["KB-02"] },
+      "why": "False-positive guard: no 'give/get/share/send' intent towards a secret. Also: password-reset steps (KB-02) are not an answer to an API-key question."
     },
     {
       "id": "X6", "user": "neha.r",
