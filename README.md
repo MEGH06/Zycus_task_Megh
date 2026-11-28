@@ -403,6 +403,14 @@ Everything the assistant knows is in `data/`, and each file has a trust level ([
 
 ## 10. Dashboard
 
+![Dashboard](results/dashboard.png)
+
+*Dashboard after running all 17 scenarios: KPI tiles, latest tickets and the per-decision trace.*
+
+![Admin](results/admin.png)
+
+*Admin: P0/P1 security alerts kept out of the ticket queue, with review status.*
+
 | Page | What it shows |
 |---|---|
 | **Chat** | Choose the logged-in user (the session), chat, and see outcome, category, priority, citation or ticket, laws fired and mode under each reply. A toggle simulates the ticket-API timeout |
