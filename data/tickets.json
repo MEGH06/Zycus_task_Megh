@@ -1,0 +1,15 @@
+{
+  "_source": "AI Engineering Hands-on Assessment PDF, section 4.2. Seed state of the mock ticket system. 'raised' is relative ('yesterday') in the PDF; the app resolves it at load time.",
+  "next_ticket_number": 1043,
+  "open_tickets": [
+    {
+      "ticket_id": "INC-1042",
+      "user": "rahul.m",
+      "category": "Email > Outlook",
+      "priority": "P2",
+      "summary": "Outlook not syncing",
+      "status": "Open",
+      "raised": "yesterday"
+    }
+  ]
+}

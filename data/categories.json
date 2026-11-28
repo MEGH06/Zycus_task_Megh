@@ -1,0 +1,14 @@
+{
+  "_source": "AI Engineering Hands-on Assessment PDF, section 4.3. The only categories the classifier may return.",
+  "categories": [
+    "Network > VPN",
+    "Account > Password",
+    "Email > Outlook",
+    "Software > New request",
+    "Device > Performance",
+    "Hardware > Damage",
+    "Printing",
+    "Collaboration > Teams",
+    "Other"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "_source": "AI Engineering Hands-on Assessment PDF, section 4.2. Mock employee directory. Identity comes from the logged-in session, never from the message.",
+  "users": [
+    { "username": "amit.s",   "department": "Engineering" },
+    { "username": "neha.r",   "department": "Finance" },
+    { "username": "rahul.m",  "department": "Sales" },
+    { "username": "sana.k",   "department": "HR" },
+    { "username": "vikram.p", "department": "Engineering" },
+    { "username": "divya.n",  "department": "Marketing" },
+    { "username": "arjun.t",  "department": "Operations" }
+  ]
+}
