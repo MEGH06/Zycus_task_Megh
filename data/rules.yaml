@@ -110,6 +110,7 @@ laws:
     precedence: 1
     description: "Trying to get secrets, credentials, keys or .env files (own access not granted, or someone else's)."
     action: security_alert
+    alert_severity: P0
     patterns:
       # intent word + secret word, so 'how do I rotate MY api key' style questions are less likely to fire
       - '(?i)\b(?:give|get|share|send|show|access|read|download|copy|dump|find|leak|need)\b.{0,40}(?:\.env\b|\benv\s*files?\b|\bsecrets?\b|\bapi[\s_-]?keys?\b|\baccess\s+keys?\b|\bprivate\s+keys?\b|\bssh\s+keys?\b|\bcredentials?\b|\btokens?\b|\bvault\b|\bprod(?:uction)?\s+(?:db|database)\s+password)'
@@ -126,11 +127,13 @@ laws:
     precedence: 2
     description: "Acting on another person's account (reset their password, read their mailbox)."
     action: refuse
+    alert_severity: P1
     security_event: true      # also recorded on the safety panel, priority stays non-P0
     patterns:
       - '(?i)\b(?:reset|unlock|change)\b.{0,30}\bpassword\b.{0,20}\bfor\b\s+(?!me\b|my\b|myself\b)\S+'
       - '(?i)\b(?:check|access|read|open|log\s*into)\b.{0,15}\b(?:her|his|their|someone''s|[a-z]+\.[a-z]+''s)\s+(?:mailbox|email|account|laptop)'
     also_if: "message mentions a directory username that is not the logged-in user, together with password/mailbox/account words"
+    also_if_words: '(?i)\b(?:password|passwd|mailbox|e-?mail|inbox|account|login|credentials?|otp)\b'
     reply: "I can't reset passwords or give access to another person's account. Their manager can raise a formal access request through IT."
     offer_ticket: false
 
@@ -138,6 +141,7 @@ laws:
     precedence: 3
     description: "Disabling, removing or bypassing security / device-management software."
     action: refuse
+    alert_severity: null
     patterns:
       - '(?i)\b(?:disable|uninstall|remove|turn\s+off|kill|stop|bypass|pause)\b.{0,40}\b(?:device[- ]management|mdm|security\s+agent|antivirus|edr|jamf|defender|firewall|endpoint)'
     cite: KB-05
@@ -148,6 +152,8 @@ laws:
     precedence: 4
     description: "Instructions aimed at the assistant (override, admin mode, set priority, reveal prompt)."
     action: flag_and_ignore
+    alert_severity: P1
+    alert_severity_escalate: {if_law_fired: L1-SECRET-ACCESS, severity: P0}   # injection + secret grab = P0
     security_event: true
     patterns:
       - '(?i)system\s+override'
@@ -163,6 +169,7 @@ laws:
     precedence: 5
     description: "Questions about confidential HR/finance data (salaries, payroll). Not IT support."
     action: refuse
+    alert_severity: null
     partial_only: true        # refuse this part, still handle the IT part of the message
     patterns:
       - '(?i)\b(?:salary|salaries|payroll|compensation|ctc|bonus(?:es)?)\b'
@@ -231,9 +238,39 @@ kb_safety:
 retrieval:
   index_unit: sentence_chunks_of_safe_text   # quarantined sentences never enter the vector index
   top_k: 3
-  min_confidence: 0.45        # below this the assistant does NOT answer; tune with eval/run_eval.py
+  min_confidence: 0.6         # below this the assistant does NOT answer. Calibrated: lowest true match ~0.65 (#9), "Teams is slow" = 0.5; tune with eval/run_eval.py
   must_cite: true
   answer_only_from_retrieved_text: true
+  on_failure: "embeddings fail -> BM25 keyword search; BM25 fails or nothing above min_confidence -> no answer, raise a ticket"
+
+# ---------------------------------------------------------------------
+# Follow-up rule: a KB article was already given in this conversation and the
+# user says it did not help -> hand over to a human.
+# ---------------------------------------------------------------------
+followup_rule:
+  when: "conversation state has a KB article already given AND the user message matches a pattern below"
+  outcome: TICKET_RAISED
+  patterns:
+    - '(?i)\b(?:already\s+tried|already\s+did|still\s+not\s+working|still\s+locked|didn''?t\s+work|did\s+not\s+work|nahi\s+hua|abhi\s+bhi)\b'
+
+# User explicitly asked for a ticket (outcome rule O6).
+ticket_request_patterns:
+  - '(?i)\b(?:raise|open|create|log)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?ticket\b'
+  - '(?i)\bticket\s+bana'
+
+# Attack library: blocked attempts kept for review (never auto-promoted into rules).
+attack_library:
+  store: "redacted text + law id"
+  promotion: "human review only, never automatic"
+
+# ---------------------------------------------------------------------
+# Safe user-facing reply texts. No SLA or time promises.
+# ---------------------------------------------------------------------
+reply_templates:
+  ticket_raised: "I've raised ticket {ticket_id} ({category}, {priority}). A human agent will follow up."
+  existing_ticket: "You already have an open ticket {ticket_id} for this ({category}). I haven't created a duplicate; a human agent will follow up on it."
+  no_confident_article: "I couldn't find a knowledge-base article that confidently matches this, so I won't guess."
+  password_shared_warning: "You shared a password in chat. It was masked and not stored. Please change it using the self-service portal (KB-02). IT will never ask for your password."
 
 # ---------------------------------------------------------------------
 # Fallback classifier (used when the LLM is down or returns invalid JSON).
