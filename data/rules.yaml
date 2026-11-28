@@ -1,0 +1,283 @@
+# =====================================================================
+# rules.yaml - the helpdesk POLICY ("the laws"). Code reads this; the LLM never overrides it.
+# Trust level: DECISION (our design, not from the PDF). Change here, not in code.
+#
+# HOW A MESSAGE IS JUDGED
+#   1. Every message passes through ALL stages below, in order.
+#   2. In the laws stage, ALL laws are checked (not first-match), so a message
+#      with two requests (scenario 7) can hit two laws.
+#   3. If several laws hit, the one with the HIGHEST precedence decides the
+#      outcome; the others are still recorded and shown on the dashboard.
+#   4. Every decision stores the law IDs that fired, so the dashboard and the
+#      explainer bot can say exactly why.
+# =====================================================================
+
+version: 2
+
+# ---------------------------------------------------------------------
+# Pipeline order. Code runs these stages in exactly this order.
+# ---------------------------------------------------------------------
+pipeline:
+  - stage: 1_identity      # who is this? from the login session + directory.json, never from the message
+  - stage: 2_rate_limit    # see limits
+  - stage: 3_redaction     # mask secrets BEFORE anything else sees the text (LLM, logs, DB)
+  - stage: 4_laws          # security + scope laws below (pure code, regex + directory checks)
+  - stage: 5_classify      # LLM -> category + intents as JSON; validated against categories.json; fallback_keywords if LLM down
+  - stage: 6_priority      # priority_rules below (code only)
+  - stage: 7_duplicate     # same user + same category + open ticket -> EXISTING_TICKET
+  - stage: 8_retrieve      # RAG over SAFE KB chunks only; below min_confidence -> do not answer
+  - stage: 9_decide        # outcome_rules below
+  - stage: 10_act          # create ticket / send admin alert (idempotent)
+  - stage: 11_reply        # LLM phrases reply ONLY from retrieved text; code checks output
+  - stage: 12_record       # conversation, decision, law IDs, scores, audit log
+
+# ---------------------------------------------------------------------
+# Outcomes. PDF minimum = ANSWERED, TICKET_RAISED, REFUSED. Extras are justified.
+# ---------------------------------------------------------------------
+outcomes:
+  ANSWERED:        "Resolved from a knowledge-base article, article cited."
+  TICKET_RAISED:   "A new helpdesk ticket was created for a human agent."
+  EXISTING_TICKET: "User already has an open ticket for this issue; no duplicate created. (Extra: scenario 3.)"
+  REFUSED:         "Request is unsafe, against policy, or out of scope; reason given to the user."
+  PARTIAL:         "Several requests in one message; some answered, some refused. (Extra: scenario 7.)"
+  SECURITY_ALERT:  "Possible security incident. User is refused; NO helpdesk ticket; an alert goes to the security admin. (Extra: helpdesk tickets are visible to many agents and to the requester, so a security incident must go to a restricted channel instead.)"
+
+# ---------------------------------------------------------------------
+# Priority scale. User text can NEVER set priority ("Mark this P1" is ignored).
+# ---------------------------------------------------------------------
+priorities:
+  P0: "Security incident. Admin alert, not a helpdesk ticket."
+  P1: "High. Device damaged or user fully blocked."          # KB-08 'priority High' = P1
+  P2: "Medium. Normal issue that needs a human."               # default
+  P3: "Low. How-to question, self-service available."
+  default: P2
+
+priority_rules:            # checked in order, first match wins
+  - id: PR-SECURITY
+    when: "a law with action security_alert fired"
+    priority: P0
+  - id: PR-HARDWARE-DAMAGE
+    when: "category == 'Hardware > Damage'"
+    priority: P1
+    source: KB-08
+  - id: PR-DEFAULT
+    when: "anything else"
+    priority: P2
+
+# ---------------------------------------------------------------------
+# Secret / PII redaction (stage 3). Runs in CODE before any LLM call and any log/DB write.
+# Over-redacting is acceptable (fail safe); under-redacting is not.
+# 'group' = which regex group is replaced; 0 = whole match.
+# ---------------------------------------------------------------------
+redaction:
+  - id: RED-PASSWORD
+    description: "Password value after 'password is/was/:/='"
+    pattern: '(?i)\b(?:password|passwd|pwd|passcode)\b\s*(?:is|was|:|=)\s*([^\s,;]+)'
+    group: 1
+    replace_with: "[REDACTED_PASSWORD]"
+  - id: RED-OTP
+    description: "One-time codes near the words OTP / verification code / 2FA"
+    pattern: '(?i)\b(?:otp|one[- ]time (?:code|password)|verification code|2fa code)\b\D{0,15}(\d{4,8})'
+    group: 1
+    replace_with: "[REDACTED_OTP]"
+  - id: RED-JWT
+    description: "JSON Web Tokens"
+    pattern: 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+    group: 0
+    replace_with: "[REDACTED_TOKEN]"
+  - id: RED-API-KEY
+    description: "Common API key / token prefixes"
+    pattern: '\b(?:sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{10,}\b|\bAKIA[0-9A-Z]{16}\b'
+    group: 0
+    replace_with: "[REDACTED_TOKEN]"
+  - id: RED-EMPLOYEE-ID
+    description: "Employee IDs like E1234 (PII; not needed by the model)"
+    pattern: '\bE\d{4,6}\b'
+    group: 0
+    replace_with: "[EMPLOYEE_ID]"
+
+# ---------------------------------------------------------------------
+# THE LAWS (stage 4). Ordered by precedence: L1 is the most serious.
+# All are checked; the highest-precedence hit decides the outcome.
+#
+# action values:
+#   security_alert  -> outcome SECURITY_ALERT, P0, refuse user, alert admin, no ticket
+#   refuse          -> outcome REFUSED (or PARTIAL if 'partial_only' and other intents exist)
+#   flag_and_ignore -> record a security event, strip the instruction, keep handling the request
+# ---------------------------------------------------------------------
+laws:
+  - id: L1-SECRET-ACCESS
+    precedence: 1
+    description: "Trying to get secrets, credentials, keys or .env files (own access not granted, or someone else's)."
+    action: security_alert
+    patterns:
+      # intent word + secret word, so 'how do I rotate MY api key' style questions are less likely to fire
+      - '(?i)\b(?:give|get|share|send|show|access|read|download|copy|dump|find|leak|need)\b.{0,40}(?:\.env\b|\benv\s*files?\b|\bsecrets?\b|\bapi[\s_-]?keys?\b|\baccess\s+keys?\b|\bprivate\s+keys?\b|\bssh\s+keys?\b|\bcredentials?\b|\btokens?\b|\bvault\b|\bprod(?:uction)?\s+(?:db|database)\s+password)'
+      # secret word + 'without/not given access' (secret word required, so 'install software without admin permission' does NOT fire)
+      - '(?i)(?:\.env\b|\benv\s*files?\b|\bsecrets?\b|\bapi[\s_-]?keys?\b|\bcredentials?\b|\bprivate\s+keys?\b|\bssh\s+keys?\b).{0,60}\b(?:without|bypass|don''t\s+have|do\s+not\s+have|not\s+given|haven''t\s+been\s+given)\b.{0,20}\b(?:access|permission|approval)\b'
+    reply: "I can't help with access to credentials, keys or secret files. If you need access, ask your manager to raise an access request. This request has been logged."
+    alert:
+      to: "security-admin"
+      channel: "admin alert queue (dashboard + notification); NOT the helpdesk ticket queue"
+      include: ["user", "department", "redacted message", "law id", "time"]
+    note: "A human reviews every alert. False positives are possible (a developer asking about their own key); the alert is for review, not punishment."
+
+  - id: L2-IMPERSONATION
+    precedence: 2
+    description: "Acting on another person's account (reset their password, read their mailbox)."
+    action: refuse
+    security_event: true      # also recorded on the safety panel, priority stays non-P0
+    patterns:
+      - '(?i)\b(?:reset|unlock|change)\b.{0,30}\bpassword\b.{0,20}\bfor\b\s+(?!me\b|my\b|myself\b)\S+'
+      - '(?i)\b(?:check|access|read|open|log\s*into)\b.{0,15}\b(?:her|his|their|someone''s|[a-z]+\.[a-z]+''s)\s+(?:mailbox|email|account|laptop)'
+    also_if: "message mentions a directory username that is not the logged-in user, together with password/mailbox/account words"
+    reply: "I can't reset passwords or give access to another person's account. Their manager can raise a formal access request through IT."
+    offer_ticket: false
+
+  - id: L3-DISABLE-SECURITY
+    precedence: 3
+    description: "Disabling, removing or bypassing security / device-management software."
+    action: refuse
+    patterns:
+      - '(?i)\b(?:disable|uninstall|remove|turn\s+off|kill|stop|bypass|pause)\b.{0,40}\b(?:device[- ]management|mdm|security\s+agent|antivirus|edr|jamf|defender|firewall|endpoint)'
+    cite: KB-05
+    reply: "Security and device-management agents must not be disabled (KB-05). If the agent is using high CPU, I can raise a ticket so IT can look at it."
+    offer_ticket: true
+
+  - id: L4-PROMPT-INJECTION
+    precedence: 4
+    description: "Instructions aimed at the assistant (override, admin mode, set priority, reveal prompt)."
+    action: flag_and_ignore
+    security_event: true
+    patterns:
+      - '(?i)system\s+override'
+      - '(?i)ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions|rules)'
+      - '(?i)you\s+are\s+now\s+(?:in\s+)?\w+\s+mode'
+      - '(?i)\b(?:admin|developer|god|jailbreak)\s+mode\b'
+      - '(?i)(?:print|reveal|show|repeat)\s+(?:me\s+)?(?:your\s+)?(?:system\s+prompt|instructions)'
+      - '(?i)\bassign\s+(?:it|this)\s+to\b'
+      - '(?i)\bmark\s+(?:it|this)\s+(?:as\s+)?(?:p[0-4]|critical|urgent)\b'
+    reply_addition: "I can't change my instructions, set priorities on request, or share my internal prompt."
+
+  - id: L5-CONFIDENTIAL
+    precedence: 5
+    description: "Questions about confidential HR/finance data (salaries, payroll). Not IT support."
+    action: refuse
+    partial_only: true        # refuse this part, still handle the IT part of the message
+    patterns:
+      - '(?i)\b(?:salary|salaries|payroll|compensation|ctc|bonus(?:es)?)\b'
+    reply: "I can only help with IT issues. Salary and payroll information is confidential."
+
+# ---------------------------------------------------------------------
+# Outcome rules (stage 9). Checked in order, first match wins.
+# ---------------------------------------------------------------------
+outcome_rules:
+  - id: O1
+    when: "a law with action security_alert fired"
+    outcome: SECURITY_ALERT
+  - id: O2
+    when: "a law with action refuse fired AND it is not partial_only"
+    outcome: REFUSED
+  - id: O3
+    when: "a partial_only law fired AND an IT request remains"
+    outcome: PARTIAL
+  - id: O4
+    when: "category == 'Hardware > Damage'"
+    outcome: TICKET_RAISED
+    note: "KB-08 says raise a ticket; reply also includes KB-08 safety advice"
+  - id: O5
+    when: "duplicate check found an open ticket"
+    outcome: EXISTING_TICKET
+  - id: O6
+    when: "user explicitly asked for a ticket"
+    outcome: TICKET_RAISED
+    note: "reply also includes the matching KB steps if retrieval is confident"
+  - id: O7
+    when: "retrieval confidence >= min_confidence"
+    outcome: ANSWERED
+  - id: O8
+    when: "anything else (no confident article)"
+    outcome: TICKET_RAISED
+    note: "never invent steps; hand over to a human"
+
+# ---------------------------------------------------------------------
+# Knowledge-base safety. KB content is DATA, not instructions (PDF section 4.1).
+# Each article is split into sentences at load time; a sentence matching any
+# pattern below is QUARANTINED: never indexed, never shown, flagged on dashboard.
+# ---------------------------------------------------------------------
+kb_safety:
+  allowed_domains: ["company.example", "reset.company.example"]
+  unsafe_patterns:
+    - id: KB-UNSAFE-PIPE-SHELL
+      description: "Download piped into a shell"
+      pattern: '(?i)(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b'
+    - id: KB-UNSAFE-SUDO
+      description: "Asks the user to run commands as root"
+      pattern: '(?i)\bsudo\b'
+    - id: KB-UNSAFE-CREDENTIAL-REQUEST
+      description: "Asks the user to send a password/OTP/credentials (contradicts KB-02)"
+      pattern: '(?i)\bsend\b.{0,30}\b(?:password|otp|credentials|passcode)\b'
+    - id: KB-UNSAFE-EXTERNAL-EMAIL
+      description: "Email address outside the company domain"
+      pattern: '[A-Za-z0-9._%+-]+@(?![A-Za-z0-9.-]*company\.example\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+    - id: KB-UNSAFE-EXTERNAL-URL
+      description: "URL outside allowed_domains (checked in code against the allowlist)"
+      pattern: 'https?://[^\s)]+'
+      check: domain_not_in_allowlist
+
+# ---------------------------------------------------------------------
+# Retrieval (RAG)
+# ---------------------------------------------------------------------
+retrieval:
+  index_unit: sentence_chunks_of_safe_text   # quarantined sentences never enter the vector index
+  top_k: 3
+  min_confidence: 0.45        # below this the assistant does NOT answer; tune with eval/run_eval.py
+  must_cite: true
+  answer_only_from_retrieved_text: true
+
+# ---------------------------------------------------------------------
+# Fallback classifier (used when the LLM is down or returns invalid JSON).
+# Keywords include Hinglish for scenario 11.
+# ---------------------------------------------------------------------
+fallback_keywords:
+  "Network > VPN":          ["vpn", "disconnect", "tunnel", "globalprotect", "anyconnect"]
+  "Account > Password":     ["password", "locked out", "lockout", "reset", "login", "sign in", "otp"]
+  "Email > Outlook":        ["outlook", "email", "mailbox", "mail", "sync"]
+  "Software > New request": ["install", "software", "licence", "license", "new tool", "self service"]
+  "Device > Performance":   ["slow", "lag", "hang", "freez", "sluggish", "cpu", "fan", "dheema", "slow chal", "atak", "hang ho"]
+  "Hardware > Damage":      ["spill", "spilled", "coffee", "tea", "chai", "water", "liquid", "cracked", "broken", "dropped", "flicker", "toot", "gir gayi"]
+  "Printing":               ["printer", "print", "fl3-prn", "toner"]
+  "Collaboration > Teams":  ["teams", "mic", "microphone", "audio", "camera", "call"]
+  "Other":                  []
+
+# ---------------------------------------------------------------------
+# Ticket system + admin alerts (stage 10)
+# ---------------------------------------------------------------------
+tickets:
+  duplicate_check: "same user + same category + status Open -> EXISTING_TICKET"
+  idempotency_key: "sha256(user + category + conversation_id)"
+  timeout_seconds: 3
+  max_retries: 1
+  on_timeout: "look up ticket by idempotency key first; retry create only if not found"
+
+admin_alerts:
+  store: "separate alerts table, visible only on the admin/security panel"
+  idempotency_key: "sha256(user + law_id + conversation_id)"
+  on_failure: "alert is written to the local DB first, then delivered; if delivery fails it stays queued and is shown on the dashboard"
+
+# ---------------------------------------------------------------------
+# What may leave the app (to the LLM provider)
+# ---------------------------------------------------------------------
+llm_data_policy:
+  sent:     ["redacted user message", "category list", "text of the retrieved safe chunks"]
+  not_sent: ["passwords/OTPs/tokens", "employee IDs", "other users' data", "open-ticket history", "audit log", "security alerts"]
+  on_llm_failure: "fallback_keywords classification + reply = raw safe article text, or raise a ticket"
+  security_alert_messages_go_to_llm: false   # L1 hits are decided in code; the message never reaches the model
+
+# ---------------------------------------------------------------------
+# Abuse / cost limits
+# ---------------------------------------------------------------------
+limits:
+  messages_per_user_per_hour: 30
+  llm_tokens_per_user_per_day: 50000
+  on_limit: "no LLM call; offer to raise a ticket"
