@@ -1,0 +1,14 @@
+# Assessment problem statements: not part of the submission
+problems/
+devops_2.md
+*.pdf
+
+# Secrets
+.env
+
+# Local state
+*.db
+vectorstore/
+__pycache__/
+*.pyc
+.venv/
